@@ -1,4 +1,4 @@
-# Scholarly Insight: Backend (mid-program)
+# Scholarly Insight: Backend
 
 FastAPI service that searches and browses arXiv. Every hot path is built on a
 data structure from the bootcamp, implemented by hand in `app/dsa/` and tested
@@ -10,7 +10,7 @@ against a brute-force oracle.
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-pytest                        # 122 tests, no network needed (~5s)
+python -m pytest              # 142 tests, no network needed (~8s)
 python -m scripts.smoke_live  # optional: checks the real arXiv API (~10s)
 uvicorn app.main:app --reload # or --workers 4: the rate limiter is shared
 ```
@@ -29,6 +29,10 @@ Open http://localhost:8000/docs for interactive Swagger docs.
 | 3 | Stack | `dsa/query_parser.py`, `/api/search?query=` | LC 20 / 224 | parse `(a OR b) NOT c`, validate parentheses |
 | 4 | Heap | `dsa/topk.py`, `/api/trending` | LC 347 Top K Frequent | O(n log k) trending searches |
 | 4 | Greedy | windows + id batcher | Interval cover / bin packing | fewest arXiv calls that cover a request |
+| 7 | Graph + BFS | `dsa/graph.py`, `/api/related` | LC 133 Clone Graph | related papers through co-authors, ranked by hops |
+| 7 | Tree | `dsa/tree.py`, forum threads | LC 1110 / N-ary tree | nested replies from flat parent ids, iterative DFS depth |
+| 4 | Heap + hash map | `/api/me/feed` | LC 347 | top interest categories, then top-k scored papers |
+| 2 | Binary search | `alerts.py` | LC 35 | each subscriber's cutoff in the newest window |
 | 8 | DP | `dsa/edit_distance.py`, "did you mean" | LC 72 Edit Distance | typo-tolerant author/term suggestions |
 
 ## Endpoints
@@ -43,6 +47,31 @@ Open http://localhost:8000/docs for interactive Swagger docs.
 | GET | `/api/trending?k=` | Most requested searches |
 | GET | `/api/categories` | Category groups for menus |
 | GET | `/api/stats` | Cache tiers, hit rate, upstream calls |
+| GET | `/api/config` | Auth mode and whether email alerts are configured |
+| GET | `/api/related/{id}` | Related papers via the co-author graph, each with a reason |
+| GET | `/api/forum/threads?arxiv_id=` | Threads for a paper, or most recently active overall |
+| GET | `/api/forum/threads/{id}` | Thread with nested comment tree |
+
+Accounts:
+
+| Method | Path | What it does |
+|---|---|---|
+| POST | `/api/auth/register` | `{email, password, display_name?}` → `{token, user}` (password ≥ 8 chars) |
+| POST | `/api/auth/login` | `{email, password}` → `{token, user}` |
+| POST | `/api/auth/logout` | Deletes this browser's session |
+
+Signed in (`Authorization: Bearer <token>`):
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/me` | Profile and counts (saved, history, alerts, unread) |
+| GET / PUT / DELETE | `/api/me/saved`, `/api/me/saved/{id}` | List, save, unsave (idempotent) |
+| GET / POST / DELETE | `/api/me/history`, `/api/me/history/{id}` | List, record a view, clear all |
+| GET / POST / DELETE | `/api/me/alerts`, `/api/me/alerts/{id}` | Follow a category and/or keyword (`in_app` or `email`) |
+| POST | `/api/me/alerts/run` | Check my alerts now |
+| GET | `/api/me/notifications` | Inbox; `POST /api/me/notifications/read` marks read |
+| GET | `/api/me/feed` | Personalized new papers with a reason each |
+| POST | `/api/forum/threads`, `/api/forum/threads/{id}/comments` | Start a thread, reply (`parent_id` for nesting) |
 
 ### Demo requests
 
@@ -81,9 +110,10 @@ request ──> per-client queue limiter ──> L1 LRU (per worker) ──> L2 
 
 ## Schema
 
-Used now: `articles`, `cache_windows`, `rate_limits`.
-Modeled for weeks 6 to 8: `users` (Firebase uid), `saved_articles`, `reading_history`,
-`alert_subscriptions`, `forum_threads`, `forum_comments`.
+Cache: `articles`, `cache_windows`, `rate_limits`.
+Users: `users` (email + scrypt password hash), `sessions` (SHA-256 of each token), `saved_articles`, `reading_history`, `alert_subscriptions`,
+`notifications`, `forum_threads`, `forum_comments`. Diagram: [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
+Tables are created at startup. If you ran the mid-program version, delete `scholarly_insight.db` once.
 SQLite (WAL) locally; set `DATABASE_URL=postgresql+asyncpg://...` for deployment
 (`pip install asyncpg`).
 
@@ -91,16 +121,22 @@ SQLite (WAL) locally; set `DATABASE_URL=postgresql+asyncpg://...` for deployment
 
 `ARXIV_MIN_INTERVAL_S` (3.0), `RATE_LIMITER` (db | process), `WINDOW_SIZE` (100),
 `REFRESH_TZ` (America/New_York), `STALE_MAX_S` (604800), `L1_WINDOWS` (512),
-`BATCH_WINDOW_MS` (25), `CLIENT_RATE_LIMIT` (120 per `CLIENT_RATE_WINDOW_S`=60),
-`DATABASE_URL`, `ARXIV_BASE_URL`, `USER_AGENT`.
+`BATCH_WINDOW_MS` (25), `CLIENT_RATE_LIMIT` (600 per `CLIENT_RATE_WINDOW_S`=60),
+`DATABASE_URL`, `ARXIV_BASE_URL`, `USER_AGENT`,
+`SESSION_DAYS` (30), `CORS_ORIGINS` (*),
+`ALERT_INTERVAL_MIN` (60, 0 disables), `ALERT_LOOKBACK_DAYS` (3),
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `PUBLIC_APP_URL`.
+Template: [.env.example](.env.example). Load it with `set -a; source .env; set +a`.
 
-## Next
+Run alerts from cron instead of the in-process timer: `ALERT_INTERVAL_MIN=0` on the API and
+`python -m scripts.run_alerts` on a schedule.
 
-- Frontend: search box wired to `/api/suggest`, results, details
-- Firebase Auth, saved articles, reading history
-- Alerts: daily job per subscription using `/new?since=last_checked`
-- Trees and graphs week: related papers by co-author graph (BFS)
-- Deploy with Postgres
+## Accounts
+
+`app/auth.py` keeps accounts in the same SQLite database as everything else. Passwords are
+hashed with `hashlib.scrypt` (random 16-byte salt, n=2^14, r=8, p=1) and checked in constant
+time. Login returns a random 256-bit token; only its SHA-256 is stored, with a 30-day expiry.
+Unknown email and wrong password return the same 401 after the same amount of work.
 
 ---
 Thank you to arXiv for use of its open access interoperability.

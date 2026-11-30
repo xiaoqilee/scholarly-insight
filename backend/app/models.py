@@ -1,9 +1,8 @@
 """Database schema.
 
 Search/browse/details use: Article, CacheWindow, RateLimit.
-User features (weeks 5-7) are modeled now so the schema is stable:
-User (Firebase uid), SavedArticle, ReadingHistory, AlertSubscription,
-ForumThread, ForumComment.
+User features: User, Session, SavedArticle, ReadingHistory,
+AlertSubscription, Notification, ForumThread, ForumComment.
 
 Cache timestamps are epoch seconds (floats) so expiry math is identical on
 SQLite and Postgres.
@@ -78,10 +77,23 @@ class RateLimit(Base):
 class User(Base):
     __tablename__ = "users"
 
-    uid: Mapped[str] = mapped_column(String(128), primary_key=True)  # Firebase uid
-    email: Mapped[str] = mapped_column(String(255), unique=True)
-    display_name: Mapped[str | None] = mapped_column(String(255))
+    uid: Mapped[str] = mapped_column(String(64), primary_key=True)  # random, never the email
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)  # stored lowercase
+    display_name: Mapped[str | None] = mapped_column(String(80))
+    password_hash: Mapped[str] = mapped_column(String(255))  # scrypt$n$r$p$salt$hash, never the password
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Session(Base):
+    """A signed-in browser. Only the SHA-256 of the token is stored, so a leaked database
+    cannot be used to sign in. Deleting the row signs that browser out."""
+
+    __tablename__ = "sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_uid: Mapped[str] = mapped_column(ForeignKey("users.uid", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class SavedArticle(Base):
@@ -95,12 +107,16 @@ class SavedArticle(Base):
 
 
 class ReadingHistory(Base):
+    """One row per (user, paper); re-opening a paper bumps viewed_at and view_count."""
+
     __tablename__ = "reading_history"
+    __table_args__ = (UniqueConstraint("user_uid", "arxiv_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_uid: Mapped[str] = mapped_column(ForeignKey("users.uid", ondelete="CASCADE"), index=True)
     arxiv_id: Mapped[str] = mapped_column(ForeignKey("articles.arxiv_id"))
     viewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    view_count: Mapped[int] = mapped_column(Integer, default=1)
 
 
 class AlertSubscription(Base):
@@ -112,9 +128,25 @@ class AlertSubscription(Base):
     user_uid: Mapped[str] = mapped_column(ForeignKey("users.uid", ondelete="CASCADE"), index=True)
     category: Mapped[str | None] = mapped_column(String(32), index=True)
     keyword: Mapped[str | None] = mapped_column(String(255))
-    channel: Mapped[str] = mapped_column(String(16), default="email")  # email | in_app
+    channel: Mapped[str] = mapped_column(String(16), default="in_app")  # in_app | email
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Notification(Base):
+    """In-app inbox entry: one new paper matched one alert. Unique, so re-runs never duplicate."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (UniqueConstraint("alert_id", "arxiv_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_uid: Mapped[str] = mapped_column(ForeignKey("users.uid", ondelete="CASCADE"), index=True)
+    alert_id: Mapped[int] = mapped_column(ForeignKey("alert_subscriptions.id", ondelete="CASCADE"))
+    arxiv_id: Mapped[str] = mapped_column(ForeignKey("articles.arxiv_id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    read: Mapped[bool] = mapped_column(Boolean, default=False)
+    emailed: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class ForumThread(Base):

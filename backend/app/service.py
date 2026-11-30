@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .arxiv_client import ArxivClient, ArxivRequest, ArxivUnavailable, ParsedArticle
 from .config import settings
+from .dsa.graph import CoauthorGraph
 from .dsa.lru import LRUCache
 from .dsa.search import first_not_newer
 from .dsa.topk import top_k
@@ -143,6 +144,7 @@ class ArticleService:
         self.stale_max_s = stale_max_s
         self.l1: LRUCache[str, Window] = LRUCache(l1_windows)  # hash map + linked list
         self.index = SuggestIndex()  # tries for autocomplete
+        self.graph = CoauthorGraph()  # paper <-> author graph for related papers (BFS)
         self.query_counts: dict[str, int] = {}  # hash map feeding the trending heap
         self.batcher = IdBatcher(self._fetch_ids, batch_window_s, settings.max_ids_per_call)
         self._inflight: dict[str, asyncio.Task] = {}
@@ -223,17 +225,21 @@ class ArticleService:
 
     def _index(self, articles) -> None:
         for a in articles:
-            self.index.add_article(a.title, (x["name"] for x in a.authors), a.primary_category)
+            names = [x["name"] for x in a.authors]
+            self.index.add_article(a.title, names, a.primary_category)
+            self.graph.add_paper(a.arxiv_id, names)
 
     async def load_index(self, limit: int = settings.suggest_preload) -> int:
         """Warm the autocomplete tries from the database at startup."""
         async with self.sm() as s:
             rows = (await s.execute(
-                select(Article.title, Article.authors, Article.primary_category)
+                select(Article.arxiv_id, Article.title, Article.authors, Article.primary_category)
                 .order_by(Article.published.desc()).limit(limit)
             )).all()
-        for title, authors, cat in rows:
-            self.index.add_article(title, (x["name"] for x in authors), cat)
+        for arxiv_id, title, authors, cat in rows:
+            names = [x["name"] for x in authors]
+            self.index.add_article(title, names, cat)
+            self.graph.add_paper(arxiv_id, names)
         return len(rows)
 
     async def _load_articles(self, ids: list[str]) -> list[Article]:

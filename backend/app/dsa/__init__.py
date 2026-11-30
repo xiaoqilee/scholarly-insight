@@ -7,4 +7,6 @@ rate_window.py  Queue (deque) sliding window    LeetCode 933  Number of Recent C
 search.py       Binary search on sorted dates   LeetCode 35   Search Insert Position
 topk.py         Min-heap top-k                  LeetCode 347  Top K Frequent Elements
 edit_distance.py DP (banded)                    LeetCode 72   Edit Distance
+graph.py        Co-author graph + BFS           LeetCode 133 / 752  Clone Graph / Open the Lock
+tree.py         Comment tree from parent ids    LeetCode 1110 / 429 N-ary tree traversal
 """

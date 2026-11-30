@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
 
+from app.dsa.rate_window import SlidingWindowLimiter
 from app.main import app, build_service
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -143,6 +144,8 @@ def client(fake, clock, tmp_path):
         )
 
     app.state.service_factory = factory
+    app.state.alert_interval_min = 0  # no background timer in tests
+    app.state.client_limiter = SlidingWindowLimiter(1000, 60)  # fresh budget per test
     with TestClient(app) as c:
         yield c
     del app.state.service_factory

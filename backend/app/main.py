@@ -1,4 +1,6 @@
 """Scholarly Insight backend: search, browse and article details over arXiv."""
+import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -12,6 +14,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy import func, select
 
 from . import db as db_module
+from .alerts import AlertRunner, alert_loop
 from .arxiv_client import (
     ArxivClient,
     ArxivError,
@@ -20,6 +23,7 @@ from .arxiv_client import (
     build_search_query,
     parse_arxiv_id,
 )
+from .auth import router as auth_router
 from .categories import ALL_CODES, CATEGORIES
 from .config import settings
 from .dsa.rate_window import SlidingWindowLimiter
@@ -27,6 +31,9 @@ from .models import Article, CacheWindow
 from .ratelimit import DbLimiter, ProcessLimiter
 from .schemas import ArticleDetail, ArticleSummary, Detail, Page
 from .service import ArticleService
+from .users import router as users_router
+
+log = logging.getLogger("scholarly")
 
 SortBy = Literal["relevance", "submittedDate", "lastUpdatedDate"]
 SortOrder = Literal["ascending", "descending"]
@@ -61,27 +68,46 @@ async def lifespan(app: FastAPI):
     app.state.service = await factory()
     if not hasattr(app.state, "client_limiter"):
         app.state.client_limiter = SlidingWindowLimiter(settings.client_rate_limit, settings.client_rate_window_s)
+    app.state.alert_runner = AlertRunner(app.state.service)
+    loop_task = None
+    interval = getattr(app.state, "alert_interval_min", settings.alert_interval_min)
+    if interval > 0:
+        loop_task = asyncio.create_task(alert_loop(app.state.alert_runner, interval))
     yield
+    if loop_task:
+        loop_task.cancel()
+        await asyncio.gather(loop_task, return_exceptions=True)
     await app.state.service.aclose()
     await app.state.service.engine.dispose()
 
 
 app = FastAPI(
     title="Scholarly Insight API",
-    version="0.2.0",
-    description="Search and browse arXiv metadata. "
+    version="1.0.0",
+    description="Search, browse, follow and discuss arXiv papers. "
     "Thank you to arXiv for use of its open access interoperability.",
     lifespan=lifespan,
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Cache"],
+)
+
+
+# Served from memory, never call arXiv: autocomplete fires on every keystroke.
+_UNLIMITED = ("/api/suggest", "/api/config", "/api/categories", "/api/trending", "/api/stats")
 
 
 @app.middleware("http")
 async def per_client_rate_limit(request: Request, call_next):
     """Sliding-window queue per client IP on /api/* (see dsa/rate_window)."""
     limiter = getattr(request.app.state, "client_limiter", None)
-    if limiter is not None and request.url.path.startswith("/api/"):
+    path = request.url.path
+    if limiter is not None and path.startswith("/api/") and not path.startswith(_UNLIMITED):
         client = request.client.host if request.client else "unknown"
         allowed, retry = limiter.check(client, time.monotonic())
         if not allowed:
@@ -137,6 +163,11 @@ async def _run(svc, response, search_query, page, page_size, sort_by, sort_order
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/config", summary="Public settings the frontend needs")
+def public_config():
+    return {"email_alerts": bool(settings.smtp_host)}
 
 
 @app.get("/api/search", response_model=Page, summary="Search by keyword, author, category and date")
@@ -281,3 +312,7 @@ async def stats(svc: ArticleService = Depends(service)):
         "rate_limiter": type(svc.client.limiter).__name__,
         "min_interval_s": svc.client.limiter.interval_s,
     }
+
+
+app.include_router(auth_router)
+app.include_router(users_router)

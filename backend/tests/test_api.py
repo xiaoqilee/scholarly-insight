@@ -209,8 +209,11 @@ def test_new_since_uses_binary_search_on_cached_window(client, fake):
 def test_per_client_rate_limit_returns_429(client):
     from app.dsa.rate_window import SlidingWindowLimiter
     client.app.state.client_limiter = SlidingWindowLimiter(limit=3, window_s=60)
-    codes = [client.get("/api/categories").status_code for _ in range(4)]
+    codes = [client.get("/api/browse/cs.DB").status_code for _ in range(4)]
     assert codes == [200, 200, 200, 429]
-    r = client.get("/api/categories")
+    r = client.get("/api/browse/cs.DB")
     assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 59
     assert client.get("/health").status_code == 200  # only /api/* is limited
+    # local-only endpoints (no arXiv calls) are exempt, so typing in autocomplete never trips it
+    assert client.get("/api/suggest", params={"prefix": "ab"}).status_code == 200
+    assert client.get("/api/categories").status_code == 200
