@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 
 class Author(BaseModel):
@@ -21,6 +21,14 @@ class ArticleSummary(BaseModel):
     updated: datetime
     abs_url: str
     pdf_url: str | None
+    summary: str = Field("", exclude=True)  # full abstract stays on the detail endpoint
+
+    @computed_field
+    @property
+    def snippet(self) -> str:
+        """First ~300 characters of the abstract, cut at a word boundary, for result cards."""
+        text = " ".join(self.summary.split())
+        return text if len(text) <= 300 else text[:300].rsplit(" ", 1)[0] + "…"
 
     @field_validator("published", "updated")
     @classmethod
@@ -29,7 +37,7 @@ class ArticleSummary(BaseModel):
 
 
 class ArticleDetail(ArticleSummary):
-    summary: str
+    summary: str = Field(..., exclude=False)
     categories: list[str]
     doi: str | None
     journal_ref: str | None

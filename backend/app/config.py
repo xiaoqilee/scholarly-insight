@@ -27,10 +27,27 @@ class Settings:
     batch_window_ms: int = int(os.getenv("BATCH_WINDOW_MS", "25"))
     max_ids_per_call: int = 100
     # Per-client budget for our own API (sliding window), protects arXiv quota.
-    client_rate_limit: int = int(os.getenv("CLIENT_RATE_LIMIT", "120"))
+    client_rate_limit: int = int(os.getenv("CLIENT_RATE_LIMIT", "600"))
     client_rate_window_s: float = float(os.getenv("CLIENT_RATE_WINDOW_S", "60"))
     # Articles loaded into the autocomplete index at startup (most recent first).
     suggest_preload: int = int(os.getenv("SUGGEST_PRELOAD", "20000"))
+
+    # Accounts live in our own database (SQLite by default): email + scrypt-hashed password,
+    # and a random session token per signed-in browser.
+    session_days: int = int(os.getenv("SESSION_DAYS", "30"))
+    cors_origins: str = os.getenv("CORS_ORIGINS", "*")  # comma-separated
+
+    # Alerts: background job interval (0 disables) and how far back to look,
+    # because arXiv announces papers 1-3 days after their submission date.
+    alert_interval_min: int = int(os.getenv("ALERT_INTERVAL_MIN", "60"))
+    alert_lookback_days: int = int(os.getenv("ALERT_LOOKBACK_DAYS", "3"))
+    # Email is optional; without SMTP_HOST alerts are in-app only.
+    smtp_host: str = os.getenv("SMTP_HOST", "")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user: str = os.getenv("SMTP_USER", "")
+    smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+    smtp_from: str = os.getenv("SMTP_FROM", "Scholarly Insight <no-reply@example.com>")
+    public_app_url: str = os.getenv("PUBLIC_APP_URL", "http://localhost:5173")
 
     database_url: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./scholarly_insight.db")
     max_page_size: int = 100
@@ -42,6 +59,8 @@ class Settings:
             raise ValueError("WINDOW_SIZE must divide 30000 and be >= max page size (100)")
         if self.rate_limiter not in {"db", "process"}:
             raise ValueError("RATE_LIMITER must be 'db' or 'process'")
+        if self.session_days < 1:
+            raise ValueError("SESSION_DAYS must be at least 1")
 
 
 settings = Settings()
